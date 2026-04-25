@@ -1,0 +1,93 @@
+# Build artifacts
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.a
+*.lib
+
+# Build directories
+build/
+dist/
+bin/
+obj/
+
+# Debug files
+*.dSYM/
+*.su
+*.gch
+*.pch
+debug/
+
+# IDE and Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# CMake
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# Compiler output
+*.log
+*.tlog
+
+# Windows specific
+*.pdb
+*.ilk
+*.exp
+
+# Temporary files
+*.tmp
+*.bak
+*.backup
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+
+# Documentation build output
+docs/_build/
+docs/.sphinx/
+
+# Node modules (if using npm scripts)
+node_modules/
+package-lock.json
+yarn.lock
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# OS specific
+.AppleDouble
+.LSOverride
+*.swp
+*.bak
+
+# Visual Studio
+.vs/
+*.VC.db
+*.VC.VC.opendb
+
+# CLion
+.idea/
+cmake-build-debug/
+cmake-build-release/
+
+# Game/Simulation specific
+*.save
+*.checkpoint
+profiling_data/
+benchmark_results/

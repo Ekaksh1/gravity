@@ -1,0 +1,40 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build",
+            "type": "cppbuild",
+            "command": "C:/MinGW/bin/g++.exe",
+            "args": [
+                "-fdiagnostics-color=always",
+                "-g",
+                "-std=c++17",
+                "-DGLEW_STATIC",
+                "${workspaceFolder}/gravity_sim.cpp",
+                "-o",
+                "${workspaceFolder}/gravity_sim.exe",
+                "-LC:/MinGW/lib",
+                "-lglew32s",
+                "-lglfw3dll",
+                "-lopengl32",
+                "-lgdi32",
+                "-luser32",
+                "-lkernel32",
+                "-lshell32",
+                "-I",
+                "C:/MinGW/include"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "detail": "compiler: C:/MinGW/bin/g++.exe"
+        }
+    ]
+}
