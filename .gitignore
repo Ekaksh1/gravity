@@ -1,0 +1,20 @@
+# Compiled binaries
+*.exe
+*.o
+*.obj
+
+# IDE and build files
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Build artifacts
+build/
+dist/
+*.app
+
+# Dependencies (if using system-wide installations)
+# Uncomment if needed:
+# /glfw3.dll
