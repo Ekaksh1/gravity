@@ -1,0 +1,68 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build active file (MinGW)",
+            "type": "shell",
+            "command": "C:/MinGW/bin/g++.exe",
+            "args": [
+                "-fdiagnostics-color=always",
+                "-std=c++17",
+                "-g",
+                "-DGLEW_STATIC",
+                "${file}",
+                "-o",
+                "${fileDirname}/${fileBasenameNoExtension}.exe",
+                "-IC:/MinGW/include",
+                "-LC:/MinGW/lib",
+                "-lglfw3dll",
+                "-lglew32s",
+                "-lopengl32",
+                "-lgdi32",
+                "-luser32",
+                "-lkernel32",
+                "-lshell32"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "detail": "Build the currently open .cpp file with MinGW, GLFW, GLEW, and OpenGL."
+        },
+        {
+            "label": "build gravity_sim (MinGW)",
+            "type": "shell",
+            "command": "C:/MinGW/bin/g++.exe",
+            "args": [
+                "-fdiagnostics-color=always",
+                "-std=c++17",
+                "-g",
+                "-DGLEW_STATIC",
+                "${workspaceFolder}/gravity_sim.cpp",
+                "-o",
+                "${workspaceFolder}/gravity_sim.exe",
+                "-IC:/MinGW/include",
+                "-LC:/MinGW/lib",
+                "-lglfw3dll",
+                "-lglew32s",
+                "-lopengl32",
+                "-lgdi32",
+                "-luser32",
+                "-lkernel32",
+                "-lshell32"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ]
+        }
+    ]
+}

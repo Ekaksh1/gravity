@@ -1,497 +1,468 @@
-#define NOMINMAX
-#include <windows.h>
-#include <GL/glew.h>
-#include <GLFW/glfw3.h>
-#define GLFW_EXPOSE_NATIVE_WIN32
-#include <GLFW/glfw3native.h>
-#include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
-#include <glm/gtc/type_ptr.hpp>
-#include <vector>
-#include <iostream>
-#include <string>
+#include "gl_utils.h"
+#include "gravity_object.h"
+#include "grid_utils.h"
 
-const char* vertexShaderSource = R"glsl(
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <vector>
+
+const char *vertexShaderSource = R"glsl(
 #version 330 core
 layout(location=0) in vec3 aPos;
 uniform mat4 model;
 uniform mat4 view;
 uniform mat4 projection;
 out float lightIntensity;
+out vec3 localPos;
 void main() {
     gl_Position = projection * view * model * vec4(aPos, 1.0);
     vec3 worldPos = (model * vec4(aPos, 1.0)).xyz;
     vec3 normal = normalize(aPos);
     vec3 dirToCenter = normalize(-worldPos);
-    lightIntensity = max(dot(normal, dirToCenter), 0.15);})glsl";
+    lightIntensity = max(dot(normal, dirToCenter), 0.15);
+    localPos = aPos;
+})glsl";
 
-const char* fragmentShaderSource = R"glsl(
+const char *fragmentShaderSource = R"glsl(
 #version 330 core
 in float lightIntensity;
+in vec3 localPos;
 out vec4 FragColor;
 uniform vec4 objectColor;
-uniform bool isGrid; // Add this uniform
+uniform vec4 secondaryColor;
+uniform vec4 accentColor;
+uniform bool isGrid;
 uniform bool GLOW;
+uniform bool haloPass;
+uniform float uTime;
+uniform int surfaceType;
+uniform float patternScale;
+uniform float atmosphereStrength;
 void main() {
     if (isGrid) {
-        // If it's the grid, use the original color without lighting
         FragColor = objectColor;
-    } else if(GLOW){
-        FragColor = vec4(objectColor.rgb * 100000, objectColor.a);
-    }else {
-        // If it's an object, apply the lighting effect
-        float fade = smoothstep(0.0, 10.0, lightIntensity*10);
-        FragColor = vec4(objectColor.rgb * fade, objectColor.a);
-    }})glsl";
+    } else if (GLOW) {
+        vec3 n = normalize(localPos);
+        float plasma = 0.5 + 0.5 * sin(uTime * 3.2 + n.x * 17.0 + n.y * 11.0 + n.z * 7.0);
+        float granulation = 0.5 + 0.5 * sin((n.x + n.z) * 26.0 - uTime * 4.6);
+        float heat = clamp(0.55 * plasma + 0.45 * granulation, 0.0, 1.0);
+        vec3 deepOrange = vec3(0.95, 0.27, 0.02);
+        vec3 brightOrange = vec3(1.0, 0.62, 0.10);
+        vec3 hotCore = vec3(1.0, 0.95, 0.76);
+        vec3 sunColor = mix(deepOrange, brightOrange, heat);
+        sunColor = mix(sunColor, hotCore, 0.35 + plasma * 0.30);
+
+        if (haloPass) {
+            float haloPulse = 0.65 + 0.35 * sin(uTime * 2.0 + n.y * 8.0);
+            vec3 haloColor = mix(deepOrange, hotCore, 0.6 + 0.4 * plasma);
+            FragColor = vec4(haloColor, 0.14 * haloPulse);
+        } else {
+            FragColor = vec4(sunColor, objectColor.a);
+        }
+    } else {
+        vec3 n = normalize(localPos);
+        float s = max(patternScale, 0.1);
+        float noise1 = 0.5 + 0.5 * sin(n.x * 11.0 * s + n.z * 7.0 * s + uTime * 0.07);
+        float noise2 = 0.5 + 0.5 * sin(n.z * 15.0 * s - n.y * 9.0 * s - uTime * 0.05);
+        float noise3 = 0.5 + 0.5 * sin((n.x + n.y - n.z) * 13.0 * s);
+        float craterMask = smoothstep(0.58, 0.82, noise1 * noise2);
+        float bands = 0.5 + 0.5 * sin(n.y * 22.0 * s + noise2 * 4.0);
+        float swirls = 0.5 + 0.5 * sin((n.x * 10.0 + n.z * 14.0) * s + uTime * 0.08);
+        float cloudMask = smoothstep(0.62, 0.85, noise2 + noise3 * 0.4);
+
+        vec3 albedo = objectColor.rgb;
+        if (surfaceType == 1) {
+            albedo = mix(objectColor.rgb * 0.55, secondaryColor.rgb, craterMask);
+            albedo = mix(albedo, accentColor.rgb, smoothstep(0.78, 0.96, noise3));
+        } else if (surfaceType == 2) {
+            float haze = 0.5 + 0.5 * sin((n.x + n.z) * 8.0 * s + noise1 * 2.5);
+            albedo = mix(objectColor.rgb, secondaryColor.rgb, haze);
+            albedo = mix(albedo, accentColor.rgb, smoothstep(0.68, 0.9, noise2));
+        } else if (surfaceType == 3) {
+            float continents = smoothstep(0.5, 0.72, noise1 * 0.7 + noise3 * 0.6);
+            albedo = mix(objectColor.rgb, secondaryColor.rgb, continents);
+            albedo = mix(albedo, accentColor.rgb, cloudMask);
+        } else if (surfaceType == 4) {
+            float dunes = 0.5 + 0.5 * sin((n.x * 9.0 - n.z * 12.0) * s);
+            albedo = mix(objectColor.rgb * 0.8, secondaryColor.rgb, dunes);
+            albedo = mix(albedo, accentColor.rgb, smoothstep(0.7, 0.92, noise2));
+        } else if (surfaceType == 5) {
+            float broadBands = 0.5 + 0.5 * sin(n.y * 28.0 * s + swirls * 3.0);
+            float storm = smoothstep(0.72, 0.9, sin((n.x * 18.0 - n.y * 6.0) * s + 1.2) * 0.5 + 0.5);
+            albedo = mix(objectColor.rgb, secondaryColor.rgb, broadBands);
+            albedo = mix(albedo, accentColor.rgb, storm * 0.6);
+        } else if (surfaceType == 6) {
+            float softBands = 0.5 + 0.5 * sin(n.y * 20.0 * s + noise1 * 2.0);
+            albedo = mix(objectColor.rgb, secondaryColor.rgb, softBands);
+            albedo = mix(albedo, accentColor.rgb, smoothstep(0.78, 0.94, noise3) * 0.35);
+        } else if (surfaceType == 7) {
+            float calmBands = 0.5 + 0.5 * sin(n.y * 10.0 * s + noise2);
+            albedo = mix(objectColor.rgb, secondaryColor.rgb, calmBands * 0.45);
+            albedo = mix(albedo, accentColor.rgb, smoothstep(0.82, 0.96, noise1) * 0.18);
+        } else if (surfaceType == 8) {
+            float deepBands = 0.5 + 0.5 * sin(n.y * 14.0 * s + noise2 * 1.8);
+            float storm = smoothstep(0.74, 0.95, sin((n.x * 16.0 + n.z * 8.0) * s + 0.4) * 0.5 + 0.5);
+            albedo = mix(objectColor.rgb, secondaryColor.rgb, deepBands * 0.55);
+            albedo = mix(albedo, accentColor.rgb, storm * 0.35);
+        } else {
+            float terrain = clamp(0.55 * bands + 0.45 * noise2, 0.0, 1.0);
+            vec3 darker = objectColor.rgb * 0.72;
+            vec3 lighter = min(objectColor.rgb * 1.18, vec3(1.0));
+            albedo = mix(darker, lighter, terrain);
+        }
+        float rim = pow(1.0 - max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0), 2.4);
+        float fade = smoothstep(0.0, 10.0, lightIntensity * 10.0);
+        vec3 lit = albedo * fade;
+        lit += accentColor.rgb * rim * atmosphereStrength * 0.35;
+        FragColor = vec4(lit, objectColor.a);
+    }
+})glsl";
 
 bool running = true;
-bool pause = false;
-glm::vec3 cameraPos   = glm::vec3(0.0f, 0.0f,  1.0f);
+bool pause = true;
+glm::vec3 cameraPos = glm::vec3(0.0f, 0.0f, 1.0f);
 glm::vec3 cameraFront = glm::vec3(0.0f, 0.0f, -1.0f);
-glm::vec3 cameraUp    = glm::vec3(0.0f, 1.0f,  0.0f);
+glm::vec3 cameraUp = glm::vec3(0.0f, 1.0f, 0.0f);
 float lastX = 400.0, lastY = 300.0;
 float yaw = -90;
-float pitch =0.0;
+float pitch = 0.0;
 float deltaTime = 0.0;
 float lastFrame = 0.0;
-bool firstMouseSample = true;
 
 const double G = 6.6743e-11; // m^3 kg^-1 s^-2
 const float c = 299792458.0;
 float initMass = float(pow(10, 22));
-float sizeRatio = 30000.0f;
-const bool verboseDebugLogs = false;
-int windowWidth = 800;
-int windowHeight = 600;
-int focusedObjectIndex = 0;
+constexpr float kRadiusScale = 30000.0f;
+constexpr float kPreviewRadiusScale = 1000000.0f;
+constexpr float kPlanetRadiusScale = 12000.0f;
+constexpr float kMercuryRadiusScale = 14000.0f;
+constexpr float kVenusRadiusScale = 12500.0f;
+constexpr float kJupiterRadiusScale = 22000.0f;
+constexpr float kSaturnRadiusScale = 21000.0f;
+constexpr float kIceGiantRadiusScale = 18000.0f;
+constexpr float kMetersPerWorldUnit = 1000.0f;
+constexpr float kSimulationSpeed = 18.0f;
+constexpr float kOrbitPlaneY = 0.0f;
+constexpr float kGridWarpStrength = 0.12f;
+constexpr float kSunWarpRadius = 8000.0f;
+constexpr float kPlanetWarpRadius = 3500.0f;
+constexpr float kGravityVectorScale = 4200.0f;
+constexpr size_t kMaxTrailPoints = 140;
 
-GLFWwindow* StartGLU();
-GLuint CreateShaderProgram(const char* vertexSource, const char* fragmentSource);
-void CreateVBOVAO(GLuint& VAO, GLuint& VBO, const float* vertices, size_t vertexCount);
-void UpdateCam(GLuint shaderProgram, glm::vec3 cameraPos);
-void keyCallback(GLFWwindow* window, int key, int scancode, int action, int mods);
-void mouseButtonCallback(GLFWwindow* window, int button, int action, int mods);
-void scroll_callback(GLFWwindow* window, double xoffset, double yoffset);
+void keyCallback(GLFWwindow *window, int key, int scancode, int action, int mods);
+void mouseButtonCallback(GLFWwindow *window, int button, int action, int mods);
+void scroll_callback(GLFWwindow *window, double xoffset, double yoffset);
+void framebufferSizeCallback(GLFWwindow *window, int width, int height);
 
-void mouse_callback(GLFWwindow* window, double xpos, double ypos);
-glm::vec3 sphericalToCartesian(float r, float theta, float phi);
-void DrawGrid(GLuint shaderProgram, GLuint gridVAO, size_t vertexCount);
-std::vector<class Object> CreateSolarSystem();
-float CircularOrbitVelocity(float orbitRadiusKm, float centralMassKg);
-float CameraTranslationSpeed();
-int FindObjectIndexByName(const std::string& name);
-void FocusOnObject(int index);
-void DrawOverlayLabels(GLFWwindow* window, const glm::mat4& view, const glm::mat4& projection);
-void SetCameraLookAt(const glm::vec3& target);
-
-
-class Object {
-    public:
-        GLuint VAO, VBO;
-        glm::vec3 position = glm::vec3(400, 300, 0);
-        glm::vec3 velocity = glm::vec3(0, 0, 0);
-        size_t vertexCount;
-        glm::vec4 color = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f);
-        std::string name = "Body";
-
-        bool Initalizing = false;
-        bool Launched = false;
-        bool target = false;
-
-        float mass;
-        float density;  // kg / m^3  HYDROGEN
-        float radius;
-
-        glm::vec3 LastPos = position;
-        bool glow;
-
-        Object(glm::vec3 initPosition, glm::vec3 initVelocity, float mass, float density = 3344, glm::vec4 color = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f), bool Glow = false, std::string bodyName = "Body") {   
-            this->position = initPosition;
-            this->velocity = initVelocity;
-            this->mass = mass;
-            this->density = density;
-            this->radius = pow(((3 * this->mass/this->density)/(4 * 3.14159265359)), (1.0f/3.0f)) / sizeRatio;
-            this->color = color;
-            this->glow = Glow;
-            this->name = bodyName;
-            
-
-            // generate vertices (centered at origin)
-            std::vector<float> vertices = Draw();
-            vertexCount = vertices.size();
-
-            CreateVBOVAO(VAO, VBO, vertices.data(), vertexCount);
-        }
-
-        std::vector<float> Draw() {
-            std::vector<float> vertices;
-            int stacks = 10;
-            int sectors = 10;
-
-            // generate circumference points using integer steps
-            for(float i = 0.0f; i <= stacks; ++i){
-                float theta1 = (i / stacks) * glm::pi<float>();
-                float theta2 = (i+1) / stacks * glm::pi<float>();
-                for (float j = 0.0f; j < sectors; ++j){
-                    float phi1 = j / sectors * 2 * glm::pi<float>();
-                    float phi2 = (j+1) / sectors * 2 * glm::pi<float>();
-                    glm::vec3 v1 = sphericalToCartesian(this->radius, theta1, phi1);
-                    glm::vec3 v2 = sphericalToCartesian(this->radius, theta1, phi2);
-                    glm::vec3 v3 = sphericalToCartesian(this->radius, theta2, phi1);
-                    glm::vec3 v4 = sphericalToCartesian(this->radius, theta2, phi2);
-
-                    // Triangle 1: v1-v2-v3
-                    vertices.insert(vertices.end(), {v1.x, v1.y, v1.z}); //      /|
-                    vertices.insert(vertices.end(), {v2.x, v2.y, v2.z}); //     / |
-                    vertices.insert(vertices.end(), {v3.x, v3.y, v3.z}); //    /__|
-                    
-                    // Triangle 2: v2-v4-v3
-                    vertices.insert(vertices.end(), {v2.x, v2.y, v2.z});
-                    vertices.insert(vertices.end(), {v4.x, v4.y, v4.z});
-                    vertices.insert(vertices.end(), {v3.x, v3.y, v3.z});
-                }   
-            }
-            return vertices;
-        }
-        
-        void UpdatePos(){
-            this->position[0] += this->velocity[0] / 94;
-            this->position[1] += this->velocity[1] / 94;
-            this->position[2] += this->velocity[2] / 94;
-            this->radius = pow(((3 * this->mass/this->density)/(4 * 3.14159265359)), (1.0f/3.0f)) / sizeRatio;
-        }
-        void UpdateVertices() {
-            // generate new vertices with current radius
-            std::vector<float> vertices = Draw();
-            
-            // update VBO with new vertex data
-            glBindBuffer(GL_ARRAY_BUFFER, VBO);
-            glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STATIC_DRAW);
-        }
-        glm::vec3 GetPos() const {
-            return this->position;
-        }
-        void accelerate(float x, float y, float z){
-            this->velocity[0] += x / 96;
-            this->velocity[1] += y / 96;
-            this->velocity[2] += z / 96;
-        }
-        float CheckCollision(const Object& other) {
-            float dx = other.position[0] - this->position[0];
-            float dy = other.position[1] - this->position[1];
-            float dz = other.position[2] - this->position[2];
-            float distance = std::pow(dx*dx + dy*dy + dz*dz, (1.0f/2.0f));
-            if (other.radius + this->radius > distance){
-                return -0.2f;
-            }
-            return 1.0f;
-        }
-};
+void mouse_callback(GLFWwindow *window, double xpos, double ypos);
 std::vector<Object> objs = {};
 
-std::vector<float> CreateGridVertices(float size, int divisions, const std::vector<Object>& objs);
-std::vector<float> UpdateGridVertices(std::vector<float> vertices, const std::vector<Object>& objs);
+std::vector<float> CreateGridVertices(float size, int divisions, const glm::vec3 &center);
+std::vector<float> UpdateGridVertices(std::vector<float> vertices, const std::vector<Object> &objs);
+glm::vec3 ComputeOrbitVelocity(const glm::vec3 &position, const glm::vec3 &center, float centralMass, float orbitDirection = 1.0f);
+glm::vec3 ComputeAccelerationFrom(const Object &object, const Object &attractor);
+void ResolveCollisions(std::vector<Object> &objects);
+void UpdateTrails(std::vector<Object> &objects);
+void DrawDynamicLines(GLuint shaderProgram, GLuint vao, GLuint vbo, const std::vector<float> &vertices, GLenum mode,
+                      GLint modelLoc, GLint objectColorLoc, GLint secondaryColorLoc, GLint accentColorLoc,
+                      GLint surfaceTypeLoc, GLint patternScaleLoc, GLint atmosphereStrengthLoc, const glm::vec4 &color);
+void DrawGravityDebug(GLuint shaderProgram, GLuint vao, GLuint vbo, GLint modelLoc, GLint objectColorLoc,
+                      GLint secondaryColorLoc, GLint accentColorLoc, GLint surfaceTypeLoc, GLint patternScaleLoc,
+                      GLint atmosphereStrengthLoc, const std::vector<Object> &objects);
+void PrintTelemetry(const std::vector<Object> &objects, float simulationTime, bool paused);
+void InitializeTelemetryConsole();
+void ResetTelemetryCursor();
 
 GLuint gridVAO, gridVBO;
+GLuint debugVAO, debugVBO;
 
-float CircularOrbitVelocity(float orbitRadiusKm, float centralMassKg) {
-    float orbitRadiusMeters = orbitRadiusKm * 1000.0f;
-    return std::sqrt((G * centralMassKg) / orbitRadiusMeters);
-}
+int windowWidth = 800;
+int windowHeight = 600;
+GLuint shaderProgram = 0;
 
-float CameraTranslationSpeed() {
-    return std::max(10000.0f, glm::length(cameraPos) * 0.15f) * deltaTime;
-}
+void ApplyPlanetMaterial(Object &obj, int surfaceType, glm::vec4 secondaryColor, glm::vec4 accentColor, float patternScale, float atmosphereStrength);
 
-std::vector<Object> CreateSolarSystem() {
-    const float sunMass = 1.989e30f;
-
-    std::vector<Object> solarSystem;
-    solarSystem.emplace_back(glm::vec3(0.0f), glm::vec3(0.0f), sunMass, 1408.0f, glm::vec4(1.0f, 0.84f, 0.2f, 1.0f), true, "Sun");
-
-    auto addPlanet = [&](const std::string& name, float orbitRadiusKm, float mass, float density, glm::vec4 color, bool glow = false) -> int {
-        glm::vec3 position(orbitRadiusKm, 0.0f, 0.0f);
-        glm::vec3 velocity(0.0f, 0.0f, -CircularOrbitVelocity(orbitRadiusKm, sunMass));
-        solarSystem.emplace_back(position, velocity, mass, density, color, glow, name);
-        return static_cast<int>(solarSystem.size()) - 1;
-    };
-
-    auto addMoon = [&](const std::string& name, int parentIndex, float orbitRadiusKm, float mass, float density, glm::vec4 color) {
-        const Object& parent = solarSystem[parentIndex];
-        glm::vec3 position = parent.position + glm::vec3(orbitRadiusKm, 0.0f, 0.0f);
-        glm::vec3 velocity = parent.velocity + glm::vec3(0.0f, 0.0f, -CircularOrbitVelocity(orbitRadiusKm, parent.mass));
-        solarSystem.emplace_back(position, velocity, mass, density, color, false, name);
-    };
-
-    int mercuryIndex = addPlanet("Mercury", 57900000.0f, 3.3011e23f, 5429.0f, glm::vec4(0.70f, 0.67f, 0.62f, 1.0f));
-    int venusIndex = addPlanet("Venus", 108200000.0f, 4.8675e24f, 5243.0f, glm::vec4(0.90f, 0.72f, 0.45f, 1.0f));
-    int earthIndex = addPlanet("Earth", 149600000.0f, 5.9722e24f, 5515.0f, glm::vec4(0.25f, 0.55f, 1.0f, 1.0f));
-    int marsIndex = addPlanet("Mars", 227900000.0f, 6.4171e23f, 3933.0f, glm::vec4(0.82f, 0.41f, 0.24f, 1.0f));
-    int jupiterIndex = addPlanet("Jupiter", 778600000.0f, 1.8982e27f, 1326.0f, glm::vec4(0.84f, 0.72f, 0.53f, 1.0f));
-    int saturnIndex = addPlanet("Saturn", 1433500000.0f, 5.6834e26f, 687.0f, glm::vec4(0.90f, 0.82f, 0.62f, 1.0f));
-    int uranusIndex = addPlanet("Uranus", 2872500000.0f, 8.6810e25f, 1271.0f, glm::vec4(0.63f, 0.87f, 0.92f, 1.0f));
-    int neptuneIndex = addPlanet("Neptune", 4495100000.0f, 1.0241e26f, 1638.0f, glm::vec4(0.32f, 0.53f, 0.93f, 1.0f));
-    int plutoIndex = addPlanet("Pluto", 5906400000.0f, 1.303e22f, 1854.0f, glm::vec4(0.76f, 0.70f, 0.62f, 1.0f));
-    int haumeaIndex = addPlanet("Haumea", 6452000000.0f, 4.006e21f, 1885.0f, glm::vec4(0.83f, 0.83f, 0.86f, 1.0f));
-    int makemakeIndex = addPlanet("Makemake", 6850000000.0f, 3.1e21f, 1700.0f, glm::vec4(0.88f, 0.78f, 0.68f, 1.0f));
-    int erisIndex = addPlanet("Eris", 10125000000.0f, 1.6466e22f, 2520.0f, glm::vec4(0.86f, 0.89f, 0.95f, 1.0f));
-    int ceresIndex = addPlanet("Ceres", 413700000.0f, 9.3835e20f, 2160.0f, glm::vec4(0.68f, 0.68f, 0.70f, 1.0f));
-
-    (void)mercuryIndex;
-    (void)venusIndex;
-    (void)marsIndex;
-    (void)uranusIndex;
-    (void)haumeaIndex;
-    (void)makemakeIndex;
-    (void)erisIndex;
-    (void)ceresIndex;
-
-    addMoon("Moon", earthIndex, 384400.0f, 7.3477e22f, 3344.0f, glm::vec4(0.82f, 0.82f, 0.84f, 1.0f));
-    addMoon("Io", jupiterIndex, 421700.0f, 8.9319e22f, 3528.0f, glm::vec4(0.94f, 0.82f, 0.45f, 1.0f));
-    addMoon("Europa", jupiterIndex, 671100.0f, 4.7998e22f, 3013.0f, glm::vec4(0.85f, 0.86f, 0.92f, 1.0f));
-    addMoon("Ganymede", jupiterIndex, 1070400.0f, 1.4819e23f, 1942.0f, glm::vec4(0.62f, 0.63f, 0.67f, 1.0f));
-    addMoon("Callisto", jupiterIndex, 1882700.0f, 1.0759e23f, 1834.0f, glm::vec4(0.47f, 0.45f, 0.42f, 1.0f));
-    addMoon("Titan", saturnIndex, 1221870.0f, 1.3452e23f, 1880.0f, glm::vec4(0.92f, 0.72f, 0.39f, 1.0f));
-    addMoon("Triton", neptuneIndex, 354759.0f, 2.14e22f, 2061.0f, glm::vec4(0.72f, 0.82f, 0.96f, 1.0f));
-    addMoon("Charon", plutoIndex, 19591.0f, 1.586e21f, 1700.0f, glm::vec4(0.70f, 0.72f, 0.74f, 1.0f));
-
-    return solarSystem;
-}
-
-int FindObjectIndexByName(const std::string& name) {
-    for (size_t i = 0; i < objs.size(); ++i) {
-        if (objs[i].name == name) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
-}
-
-void FocusOnObject(int index) {
-    if (index < 0 || index >= static_cast<int>(objs.size())) {
-        return;
-    }
-
-    focusedObjectIndex = index;
-    const Object& target = objs[index];
-    float focusDistance = std::max(target.radius * 14.0f, 25000.0f);
-    glm::vec3 offset(focusDistance * 0.45f, focusDistance * 0.22f, focusDistance * 1.75f);
-    cameraPos = target.position + offset;
-    SetCameraLookAt(target.position);
-}
-
-void SetCameraLookAt(const glm::vec3& target) {
-    cameraFront = glm::normalize(target - cameraPos);
-    pitch = glm::degrees(std::asin(cameraFront.y));
-    yaw = glm::degrees(std::atan2(cameraFront.z, cameraFront.x));
-}
-
-void DrawOverlayLabels(GLFWwindow* window, const glm::mat4& view, const glm::mat4& projection) {
-    HWND hwnd = glfwGetWin32Window(window);
-    if (!hwnd) {
-        return;
-    }
-
-    HDC hdc = GetDC(hwnd);
-    if (!hdc) {
-        return;
-    }
-
-    RECT clientRect;
-    GetClientRect(hwnd, &clientRect);
-    int width = clientRect.right - clientRect.left;
-    int height = clientRect.bottom - clientRect.top;
-
-    SetBkMode(hdc, TRANSPARENT);
-
-    static HFONT labelFont = CreateFontA(
-        -18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, VARIABLE_PITCH, "Segoe UI"
-    );
-    HFONT previousFont = static_cast<HFONT>(SelectObject(hdc, labelFont));
-
-    auto drawText = [&](int x, int y, COLORREF color, const std::string& text) {
-        SetTextColor(hdc, RGB(0, 0, 0));
-        TextOutA(hdc, x + 1, y + 1, text.c_str(), static_cast<int>(text.size()));
-        SetTextColor(hdc, color);
-        TextOutA(hdc, x, y, text.c_str(), static_cast<int>(text.size()));
-    };
-
-    glm::vec4 viewport(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
-    for (size_t i = 0; i < objs.size(); ++i) {
-        const Object& obj = objs[i];
-        glm::vec3 screenPos = glm::project(obj.position, view, projection, viewport);
-        if (screenPos.z < 0.0f || screenPos.z > 1.0f) {
-            continue;
-        }
-
-        int x = static_cast<int>(screenPos.x) + 8;
-        int y = static_cast<int>(viewport.w - screenPos.y);
-        if (x < 0 || x > width - 140 || y < 0 || y > height - 20) {
-            continue;
-        }
-
-        COLORREF color = (static_cast<int>(i) == focusedObjectIndex) ? RGB(255, 240, 120) : RGB(230, 230, 230);
-        drawText(x, y, color, obj.name);
-    }
-
-    std::vector<std::string> helpLines = {
-        "Focus: " + objs[focusedObjectIndex].name,
-        "[ / ] cycle all bodies",
-        "1-0 Sun to Pluto",
-        "M Moon  I Io  E Europa  G Ganymede  C Callisto",
-        "T Titan  R Triton  H Charon  Y Ceres  X Eris",
-        "WASD move  Mouse look  Wheel zoom  Space/Shift up/down",
-        "K hold to pause  Esc/Q quit"
-    };
-
-    int textY = 24;
-    for (const std::string& line : helpLines) {
-        drawText(24, textY, RGB(255, 255, 255), line);
-        textY += 22;
-    }
-
-    SelectObject(hdc, previousFont);
-    ReleaseDC(hwnd, hdc);
-}
-
-
-int main() {
-    GLFWwindow* window = StartGLU();
-    GLuint shaderProgram = CreateShaderProgram(vertexShaderSource, fragmentShaderSource);
+int main()
+{
+    GLFWwindow *window = StartGLU("3D_TEST", 800, 600, true);
+    windowWidth = 800;
+    windowHeight = 600;
+    shaderProgram = CreateShaderProgram(vertexShaderSource, fragmentShaderSource);
 
     GLint modelLoc = glGetUniformLocation(shaderProgram, "model");
     GLint objectColorLoc = glGetUniformLocation(shaderProgram, "objectColor");
+    GLint secondaryColorLoc = glGetUniformLocation(shaderProgram, "secondaryColor");
+    GLint accentColorLoc = glGetUniformLocation(shaderProgram, "accentColor");
+    GLint timeLoc = glGetUniformLocation(shaderProgram, "uTime");
+    GLint surfaceTypeLoc = glGetUniformLocation(shaderProgram, "surfaceType");
+    GLint patternScaleLoc = glGetUniformLocation(shaderProgram, "patternScale");
+    GLint atmosphereStrengthLoc = glGetUniformLocation(shaderProgram, "atmosphereStrength");
     glUseProgram(shaderProgram);
+    float debugVertex[3] = {0.0f, 0.0f, 0.0f};
+    CreateVBOVAO(debugVAO, debugVBO, debugVertex, 3);
 
     glfwSetCursorPosCallback(window, mouse_callback);
     glfwSetScrollCallback(window, scroll_callback);
+    glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
     glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
 
-    //projection matrix
-    glm::mat4 projection = glm::perspective(
-        glm::radians(45.0f),
-        static_cast<float>(windowWidth) / static_cast<float>(windowHeight),
-        1000.0f,
-        15000000000.0f
-    );
+    // projection matrix
+    glm::mat4 projection = glm::perspective(glm::radians(70.0f), static_cast<float>(windowWidth) / static_cast<float>(windowHeight), 0.1f, 750000.0f);
     GLint projectionLoc = glGetUniformLocation(shaderProgram, "projection");
     glUniformMatrix4fv(projectionLoc, 1, GL_FALSE, glm::value_ptr(projection));
-    cameraPos = glm::vec3(0.0f, 350000000.0f, 6500000000.0f);
+    cameraPos = glm::vec3(0.0f, 3000.0f, 24000.0f);
+    pitch = -7.0f;
+    glm::vec3 initialFront;
+    initialFront.x = cos(glm::radians(yaw)) * cos(glm::radians(pitch));
+    initialFront.y = sin(glm::radians(pitch));
+    initialFront.z = sin(glm::radians(yaw)) * cos(glm::radians(pitch));
+    cameraFront = glm::normalize(initialFront);
 
-    
-    objs = CreateSolarSystem();
-    focusedObjectIndex = 0;
-    SetCameraLookAt(objs[focusedObjectIndex].position);
-    std::vector<float> gridVertices = CreateGridVertices(10000000000.0f, 24, objs);
+    objs = {
+        // Object(glm::vec3(3844, 0, 0), glm::vec3(0, 0, 228), 7.34767309*pow(10, 22), 3344),
+        // Object(glm::vec3(0, 0, 0), glm::vec3(0, 0, 0), 1.989 * pow(10, 30), 5515, glm::vec4(1.0f, 0.929f, 0.176f, 1.0f)),
+        // Object(glm::vec3(0, 0, 0), glm::vec3(0, 0, 0), 5.97219*pow(10, 24), 5515, glm::vec4(0.0f, 1.0f, 1.0f, 1.0f)),
+        Object(glm::vec3(0, kOrbitPlaneY, 1800), glm::vec3(0, 0, 0), 3.3011 * pow(10, 21), kMercuryRadiusScale, 5427, glm::vec4(0.72f, 0.62f, 0.54f, 1.0f), false, false, glm::vec4(0.82f, 0.76f, 0.63f, 0.82f), 1.4f, 2.4f, "Mercury", 0.0124f),
+        Object(glm::vec3(2100, kOrbitPlaneY, -120), glm::vec3(0, 0, 0), 4.8675 * pow(10, 22), kVenusRadiusScale, 5243, glm::vec4(0.89f, 0.72f, 0.43f, 1.0f), false, false, glm::vec4(0.82f, 0.76f, 0.63f, 0.82f), 1.4f, 2.4f, "Venus", -0.00027f),
+        Object(glm::vec3(-2600, kOrbitPlaneY, -250), glm::vec3(0, 0, 0), 5.97219 * pow(10, 22), kPlanetRadiusScale, 5515, glm::vec4(0.16f, 0.48f, 0.95f, 1.0f), false, false, glm::vec4(0.82f, 0.76f, 0.63f, 0.82f), 1.4f, 2.4f, "Earth", 0.0000727f),
+        Object(glm::vec3(3600, kOrbitPlaneY, -180), glm::vec3(0, 0, 0), 6.4171 * pow(10, 21), kPlanetRadiusScale, 3933, glm::vec4(0.83f, 0.39f, 0.20f, 1.0f), false, false, glm::vec4(0.82f, 0.76f, 0.63f, 0.82f), 1.4f, 2.4f, "Mars", 0.0000723f),
+        Object(glm::vec3(-5600, kOrbitPlaneY, 260), glm::vec3(0, 0, 0), 1.89813 * pow(10, 24), kJupiterRadiusScale, 1326, glm::vec4(0.82f, 0.67f, 0.50f, 1.0f), false, false, glm::vec4(0.82f, 0.76f, 0.63f, 0.82f), 1.4f, 2.4f, "Jupiter", 0.000176f),
+        Object(glm::vec3(7600, kOrbitPlaneY, -820), glm::vec3(0, 0, 0), 5.6834 * pow(10, 23), kSaturnRadiusScale, 687, glm::vec4(0.86f, 0.78f, 0.58f, 1.0f), false, true, glm::vec4(0.84f, 0.79f, 0.66f, 0.78f), 1.55f, 2.85f, "Saturn", 0.000164f),
+        Object(glm::vec3(-9800, kOrbitPlaneY, 620), glm::vec3(0, 0, 0), 8.6810 * pow(10, 22), kIceGiantRadiusScale, 1271, glm::vec4(0.56f, 0.83f, 0.90f, 1.0f), false, false, glm::vec4(0.82f, 0.76f, 0.63f, 0.82f), 1.4f, 2.4f, "Uranus", -0.000101f),
+        Object(glm::vec3(11800, kOrbitPlaneY, 1380), glm::vec3(0, 0, 0), 1.02413 * pow(10, 23), kIceGiantRadiusScale, 1638, glm::vec4(0.20f, 0.40f, 0.92f, 1.0f), false, false, glm::vec4(0.82f, 0.76f, 0.63f, 0.82f), 1.4f, 2.4f, "Neptune", 0.000108f),
+        Object(glm::vec3(0, kOrbitPlaneY, -350), glm::vec3(0, 0, 0), 1.989 * pow(10, 25), kRadiusScale, 5515, glm::vec4(1.0f, 0.929f, 0.176f, 1.0f), true, false, glm::vec4(0.82f, 0.76f, 0.63f, 0.82f), 1.4f, 2.4f, "Sun", 0.0000277f),
+
+    };
+    ApplyPlanetMaterial(objs[0], 1, glm::vec4(0.46f, 0.41f, 0.37f, 1.0f), glm::vec4(0.82f, 0.78f, 0.72f, 1.0f), 1.15f, 0.03f);
+    ApplyPlanetMaterial(objs[1], 2, glm::vec4(0.74f, 0.55f, 0.30f, 1.0f), glm::vec4(0.96f, 0.84f, 0.58f, 1.0f), 0.9f, 0.1f);
+    ApplyPlanetMaterial(objs[2], 3, glm::vec4(0.19f, 0.52f, 0.23f, 1.0f), glm::vec4(0.96f, 0.98f, 1.0f, 1.0f), 1.0f, 0.22f);
+    ApplyPlanetMaterial(objs[3], 4, glm::vec4(0.60f, 0.26f, 0.13f, 1.0f), glm::vec4(0.95f, 0.70f, 0.44f, 1.0f), 1.05f, 0.06f);
+    ApplyPlanetMaterial(objs[4], 5, glm::vec4(0.69f, 0.54f, 0.37f, 1.0f), glm::vec4(0.88f, 0.74f, 0.62f, 1.0f), 0.85f, 0.08f);
+    ApplyPlanetMaterial(objs[5], 6, glm::vec4(0.74f, 0.67f, 0.49f, 1.0f), glm::vec4(0.95f, 0.87f, 0.72f, 1.0f), 0.72f, 0.08f);
+    ApplyPlanetMaterial(objs[6], 7, glm::vec4(0.70f, 0.91f, 0.95f, 1.0f), glm::vec4(0.87f, 0.98f, 1.0f, 1.0f), 0.68f, 0.1f);
+    ApplyPlanetMaterial(objs[7], 8, glm::vec4(0.14f, 0.30f, 0.74f, 1.0f), glm::vec4(0.74f, 0.89f, 1.0f, 1.0f), 0.9f, 0.14f);
+    const glm::vec3 sunPosition = objs.back().position;
+    const float sunMass = objs.back().mass;
+    for (size_t i = 0; i + 1 < objs.size(); ++i)
+    {
+        objs[i].velocity = ComputeOrbitVelocity(objs[i].position, sunPosition, sunMass, 1.0f);
+    }
+    std::vector<float> gridVertices = CreateGridVertices(20000.0f, 25, cameraPos);
     CreateVBOVAO(gridVAO, gridVBO, gridVertices.data(), gridVertices.size());
+    InitializeTelemetryConsole();
+    float telemetryTimer = 0.0f;
+    float simulationTime = 0.0f;
 
-    while (!glfwWindowShouldClose(window) && running == true) {
+    while (!glfwWindowShouldClose(window) && running == true)
+    {
         float currentFrame = glfwGetTime();
-        deltaTime = currentFrame - lastFrame;
+        deltaTime = std::min(currentFrame - lastFrame, 0.05f);
         lastFrame = currentFrame;
+        float simulationDelta = deltaTime * kSimulationSpeed;
+        telemetryTimer += deltaTime;
+        if (!pause)
+        {
+            simulationTime += simulationDelta;
+        }
 
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         glfwSetKeyCallback(window, keyCallback);
         glfwSetMouseButtonCallback(window, mouseButtonCallback);
-        UpdateCam(shaderProgram, cameraPos);
-        if (!objs.empty() && objs.back().Initalizing) {
-            if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) {
+
+        // Update projection matrix with current window dimensions
+        glm::mat4 projection = glm::perspective(glm::radians(70.0f), static_cast<float>(windowWidth) / static_cast<float>(windowHeight), 0.1f, 750000.0f);
+        GLint projectionLoc = glGetUniformLocation(shaderProgram, "projection");
+        glUniformMatrix4fv(projectionLoc, 1, GL_FALSE, glm::value_ptr(projection));
+
+        UpdateViewMatrix(shaderProgram, cameraPos, cameraFront, cameraUp);
+        if (!objs.empty() && objs.back().Initalizing)
+        {
+            if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS)
+            {
                 // increase mass by 1% per second
                 objs.back().mass *= 1.0 + 1.0 * deltaTime;
-                
+
                 // update radius based on new mass
-                objs.back().radius = pow(
-                    (3 * objs.back().mass / objs.back().density) / 
-                    (4 * 3.14159265359f), 
-                    1.0f/3.0f
-                ) / sizeRatio;
-                
+                objs.back().UpdateRadius();
+
                 // update vertex data
                 objs.back().UpdateVertices();
             }
         }
 
+        if (!pause)
+        {
+            std::vector<glm::vec3> accelerations(objs.size(), glm::vec3(0.0f));
+            for (size_t i = 0; i < objs.size(); ++i)
+            {
+                if (objs[i].Initalizing || objs[i].glow)
+                {
+                    continue;
+                }
+
+                for (size_t j = 0; j < objs.size(); ++j)
+                {
+                    if (i == j || objs[j].Initalizing)
+                    {
+                        continue;
+                    }
+                    accelerations[i] += ComputeAccelerationFrom(objs[i], objs[j]);
+                }
+            }
+
+            for (size_t i = 0; i < objs.size(); ++i)
+            {
+                if (objs[i].Initalizing || objs[i].glow)
+                {
+                    continue;
+                }
+                objs[i].ApplyAcceleration(accelerations[i], simulationDelta);
+                objs[i].gravityVector = accelerations[i];
+                objs[i].IntegratePosition(simulationDelta);
+            }
+
+            ResolveCollisions(objs);
+        }
+
+        // Update rotations
+        for (auto &obj : objs)
+        {
+            obj.UpdateRotation(simulationDelta);
+        }
+
+        for (auto &obj : objs)
+        {
+            if (obj.glow)
+            {
+                obj.velocity = glm::vec3(0.0f);
+            }
+            if (obj.Initalizing)
+            {
+                obj.radius = ComputeRadius(obj.mass, obj.density, kPreviewRadiusScale);
+                obj.UpdateVertices();
+                obj.trailPoints.clear();
+            }
+        }
+        UpdateTrails(objs);
+        if (telemetryTimer >= 0.5f)
+        {
+            PrintTelemetry(objs, simulationTime, pause);
+            telemetryTimer = 0.0f;
+        }
+
         // Draw the grid
         glUseProgram(shaderProgram);
+        glUniform1f(timeLoc, currentFrame);
         glUniform4f(objectColorLoc, 1.0f, 1.0f, 1.0f, 0.25f);
+        glUniform4f(secondaryColorLoc, 1.0f, 1.0f, 1.0f, 1.0f);
+        glUniform4f(accentColorLoc, 1.0f, 1.0f, 1.0f, 1.0f);
         glUniform1i(glGetUniformLocation(shaderProgram, "isGrid"), 1);
         glUniform1i(glGetUniformLocation(shaderProgram, "GLOW"), 0);
-        gridVertices = UpdateGridVertices(gridVertices, objs);
+        glUniform1i(glGetUniformLocation(shaderProgram, "haloPass"), 0);
+        glUniform1i(surfaceTypeLoc, 0);
+        glUniform1f(patternScaleLoc, 1.0f);
+        glUniform1f(atmosphereStrengthLoc, 0.0f);
+        std::vector<float> baseGridVertices = CreateGridVertices(20000.0f, 25, cameraPos);
+        gridVertices = UpdateGridVertices(baseGridVertices, objs);
         glBindBuffer(GL_ARRAY_BUFFER, gridVBO);
         glBufferData(GL_ARRAY_BUFFER, gridVertices.size() * sizeof(float), gridVertices.data(), GL_DYNAMIC_DRAW);
         DrawGrid(shaderProgram, gridVAO, gridVertices.size());
+        DrawGravityDebug(shaderProgram, debugVAO, debugVBO, modelLoc, objectColorLoc, secondaryColorLoc, accentColorLoc,
+                         surfaceTypeLoc, patternScaleLoc, atmosphereStrengthLoc, objs);
 
         // Draw the triangles / sphere
-        for(auto& obj : objs) {
+        for (auto &obj : objs)
+        {
             glUniform4f(objectColorLoc, obj.color.r, obj.color.g, obj.color.b, obj.color.a);
+            glUniform4f(secondaryColorLoc, obj.secondaryColor.r, obj.secondaryColor.g, obj.secondaryColor.b, obj.secondaryColor.a);
+            glUniform4f(accentColorLoc, obj.accentColor.r, obj.accentColor.g, obj.accentColor.b, obj.accentColor.a);
+            glUniform1i(surfaceTypeLoc, obj.surfaceType);
+            glUniform1f(patternScaleLoc, obj.patternScale);
+            glUniform1f(atmosphereStrengthLoc, obj.atmosphereStrength);
 
-            for(auto& obj2 : objs){
-                if(&obj2 != &obj && !obj.Initalizing && !obj2.Initalizing){
-                    float dx = obj2.GetPos()[0] - obj.GetPos()[0];
-                    float dy = obj2.GetPos()[1] - obj.GetPos()[1];
-                    float dz = obj2.GetPos()[2] - obj.GetPos()[2];
-                    float distance = sqrt(dx * dx + dy * dy + dz * dz);
-
-                    if (distance > 0) {
-                        std::vector<float> direction = {dx / distance, dy / distance, dz / distance};
-                        distance *= 1000;
-                        double Gforce = (G * obj.mass * obj2.mass) / (distance * distance);
-                        
-
-                        float acc1 = Gforce / obj.mass;
-                        std::vector<float> acc = {direction[0] * acc1, direction[1]*acc1, direction[2]*acc1};
-                        if(!pause){
-                            obj.accelerate(acc[0], acc[1], acc[2]);
-                        }
-
-                        //collision
-                        obj.velocity *= obj.CheckCollision(obj2);
-                        if (verboseDebugLogs) {
-                            std::cout << "radius: " << obj.radius << std::endl;
-                        }
-                    }
-                }
-            }
-            if(obj.Initalizing){
-                obj.radius = pow(((3 * obj.mass/obj.density)/(4 * 3.14159265359)), (1.0f/3.0f)) / 1000000;
-                obj.UpdateVertices();
-            }
-
-            //update positions
-            if(!pause){
-                obj.UpdatePos();
-            }
-            
             glm::mat4 model = glm::mat4(1.0f);
-            model = glm::translate(model, obj.position); // apply position
-            glUniformMatrix4fv(modelLoc, 1, GL_FALSE, glm::value_ptr(model));
             glUniform1i(glGetUniformLocation(shaderProgram, "isGrid"), 0);
-            if(obj.glow){
+            if (obj.glow)
+            {
+                glm::mat4 haloModel = glm::translate(model, obj.position);
+                haloModel = glm::scale(haloModel, glm::vec3(1.55f));
+                glUniformMatrix4fv(modelLoc, 1, GL_FALSE, glm::value_ptr(haloModel));
                 glUniform1i(glGetUniformLocation(shaderProgram, "GLOW"), 1);
-            } else {
-                glUniform1i(glGetUniformLocation(shaderProgram, "GLOW"), 0);
+                glUniform1i(glGetUniformLocation(shaderProgram, "haloPass"), 1);
+                glDepthMask(GL_FALSE);
+                glBindVertexArray(obj.VAO);
+                glDrawArrays(GL_TRIANGLES, 0, obj.vertexCount / 3);
+                glDepthMask(GL_TRUE);
             }
-            
+            else
+            {
+                glUniform1i(glGetUniformLocation(shaderProgram, "GLOW"), 0);
+                glUniform1i(glGetUniformLocation(shaderProgram, "haloPass"), 0);
+            }
+
+            model = glm::translate(model, obj.position);
+            model = model * obj.GetRotationMatrix();
+            glUniformMatrix4fv(modelLoc, 1, GL_FALSE, glm::value_ptr(model));
+            if (obj.glow)
+            {
+                glUniform1i(glGetUniformLocation(shaderProgram, "haloPass"), 0);
+            }
+
+            if (obj.hasRing)
+            {
+                glUniform4f(objectColorLoc, obj.ringColor.r, obj.ringColor.g, obj.ringColor.b, obj.ringColor.a);
+                glUniform4f(secondaryColorLoc, obj.ringColor.r * 0.92f, obj.ringColor.g * 0.92f, obj.ringColor.b * 0.92f, obj.ringColor.a);
+                glUniform4f(accentColorLoc, 0.98f, 0.94f, 0.84f, 1.0f);
+                glUniform1i(glGetUniformLocation(shaderProgram, "isGrid"), 1);
+                glUniform1i(glGetUniformLocation(shaderProgram, "GLOW"), 0);
+                glUniform1i(glGetUniformLocation(shaderProgram, "haloPass"), 0);
+                glUniform1i(surfaceTypeLoc, 0);
+                glUniform1f(patternScaleLoc, 1.0f);
+                glUniform1f(atmosphereStrengthLoc, 0.0f);
+                glBindVertexArray(obj.ringVAO);
+                glDrawArrays(GL_TRIANGLES, 0, obj.ringVertexCount / 3);
+                glUniform4f(objectColorLoc, obj.color.r, obj.color.g, obj.color.b, obj.color.a);
+                glUniform4f(secondaryColorLoc, obj.secondaryColor.r, obj.secondaryColor.g, obj.secondaryColor.b, obj.secondaryColor.a);
+                glUniform4f(accentColorLoc, obj.accentColor.r, obj.accentColor.g, obj.accentColor.b, obj.accentColor.a);
+                glUniform1i(glGetUniformLocation(shaderProgram, "isGrid"), 0);
+                glUniform1i(surfaceTypeLoc, obj.surfaceType);
+                glUniform1f(patternScaleLoc, obj.patternScale);
+                glUniform1f(atmosphereStrengthLoc, obj.atmosphereStrength);
+            }
+
             glBindVertexArray(obj.VAO);
             glDrawArrays(GL_TRIANGLES, 0, obj.vertexCount / 3);
         }
-        
-        glm::mat4 labelView = glm::lookAt(cameraPos, cameraPos + cameraFront, cameraUp);
+
         glfwSwapBuffers(window);
-        DrawOverlayLabels(window, labelView, projection);
         glfwPollEvents();
     }
 
-    for (auto& obj : objs) {
+    for (auto &obj : objs)
+    {
         glDeleteVertexArrays(1, &obj.VAO);
         glDeleteBuffers(1, &obj.VBO);
+        if (obj.hasRing)
+        {
+            glDeleteVertexArrays(1, &obj.ringVAO);
+            glDeleteBuffers(1, &obj.ringVBO);
+        }
     }
 
     glDeleteVertexArrays(1, &gridVAO);
     glDeleteBuffers(1, &gridVBO);
+    glDeleteVertexArrays(1, &debugVAO);
+    glDeleteBuffers(1, &debugVBO);
 
     glDeleteProgram(shaderProgram);
     glfwTerminate();
@@ -500,227 +471,100 @@ int main() {
     return 0;
 }
 
-GLFWwindow* StartGLU() {
-    if (!glfwInit()) {
-        std::cout << "Failed to initialize GLFW, panic" << std::endl;
-        return nullptr;
-    }
-    GLFWmonitor* primaryMonitor = glfwGetPrimaryMonitor();
-    const GLFWvidmode* videoMode = glfwGetVideoMode(primaryMonitor);
-    if (!primaryMonitor || !videoMode) {
-        std::cerr << "Failed to get primary monitor video mode." << std::endl;
-        glfwTerminate();
-        return nullptr;
-    }
-
-    windowWidth = videoMode->width;
-    windowHeight = videoMode->height;
-    lastX = static_cast<float>(windowWidth) * 0.5f;
-    lastY = static_cast<float>(windowHeight) * 0.5f;
-    firstMouseSample = true;
-
-    glfwWindowHint(GLFW_RED_BITS, videoMode->redBits);
-    glfwWindowHint(GLFW_GREEN_BITS, videoMode->greenBits);
-    glfwWindowHint(GLFW_BLUE_BITS, videoMode->blueBits);
-    glfwWindowHint(GLFW_REFRESH_RATE, videoMode->refreshRate);
-
-    GLFWwindow* window = glfwCreateWindow(windowWidth, windowHeight, "3D_TEST", primaryMonitor, NULL);
-    if (!window) {
-        std::cerr << "Failed to create GLFW window." << std::endl;
-        glfwTerminate();
-        return nullptr;
-    }
-    glfwMakeContextCurrent(window);
-
-    glewExperimental = GL_TRUE;
-    if (glewInit() != GLEW_OK) {
-        std::cerr << "Failed to initialize GLEW." << std::endl;
-        glfwTerminate();
-        return nullptr;
-    }
-
-    glEnable(GL_DEPTH_TEST);
-    glViewport(0, 0, windowWidth, windowHeight);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-    return window;
-}
-
-GLuint CreateShaderProgram(const char* vertexSource, const char* fragmentSource) {
-    // Vertex shader
-    GLuint vertexShader = glCreateShader(GL_VERTEX_SHADER);
-    glShaderSource(vertexShader, 1, &vertexSource, nullptr);
-    glCompileShader(vertexShader);
-
-    GLint success;
-    glGetShaderiv(vertexShader, GL_COMPILE_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetShaderInfoLog(vertexShader, 512, nullptr, infoLog);
-        std::cerr << "Vertex shader compilation failed: " << infoLog << std::endl;
-    }
-
-    // Fragment shader
-    GLuint fragmentShader = glCreateShader(GL_FRAGMENT_SHADER);
-    glShaderSource(fragmentShader, 1, &fragmentSource, nullptr);
-    glCompileShader(fragmentShader);
-
-    glGetShaderiv(fragmentShader, GL_COMPILE_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetShaderInfoLog(fragmentShader, 512, nullptr, infoLog);
-        std::cerr << "Fragment shader compilation failed: " << infoLog << std::endl;
-    }
-
-    // Shader program
-    GLuint shaderProgram = glCreateProgram();
-    glAttachShader(shaderProgram, vertexShader);
-    glAttachShader(shaderProgram, fragmentShader);
-    glLinkProgram(shaderProgram);
-
-    glGetProgramiv(shaderProgram, GL_LINK_STATUS, &success);
-    if (!success) {
-        char infoLog[512];
-        glGetProgramInfoLog(shaderProgram, 512, nullptr, infoLog);
-        std::cerr << "Shader program linking failed: " << infoLog << std::endl;
-    }
-
-    glDeleteShader(vertexShader);
-    glDeleteShader(fragmentShader);
-
-    return shaderProgram;
-}
-void CreateVBOVAO(GLuint& VAO, GLuint& VBO, const float* vertices, size_t vertexCount) {
-    glGenVertexArrays(1, &VAO);
-    glGenBuffers(1, &VBO);
-
-    glBindVertexArray(VAO);
-    glBindBuffer(GL_ARRAY_BUFFER, VBO);
-    glBufferData(GL_ARRAY_BUFFER, vertexCount * sizeof(float), vertices, GL_STATIC_DRAW);
-
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
-    glEnableVertexAttribArray(0);
-    glBindVertexArray(0);
-}
-
-void UpdateCam(GLuint shaderProgram, glm::vec3 cameraPos) {
-    glUseProgram(shaderProgram);
-    glm::mat4 view = glm::lookAt(cameraPos, cameraPos + cameraFront, cameraUp);
-    GLint viewLoc = glGetUniformLocation(shaderProgram, "view");
-    glUniformMatrix4fv(viewLoc, 1, GL_FALSE, glm::value_ptr(view));
-}
-
-void keyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
-    float cameraSpeed = CameraTranslationSpeed();
+void keyCallback(GLFWwindow *window, int key, int scancode, int action, int mods)
+{
+    float cameraSpeed = 10000.0f * deltaTime;
     bool shiftPressed = (mods & GLFW_MOD_SHIFT) != 0;
-    
-    if (action == GLFW_PRESS) {
-        if (key == GLFW_KEY_LEFT_BRACKET && !objs.empty()) {
-            FocusOnObject((focusedObjectIndex - 1 + static_cast<int>(objs.size())) % static_cast<int>(objs.size()));
-        }
-        if (key == GLFW_KEY_RIGHT_BRACKET && !objs.empty()) {
-            FocusOnObject((focusedObjectIndex + 1) % static_cast<int>(objs.size()));
-        }
-        if (key == GLFW_KEY_1) FocusOnObject(FindObjectIndexByName("Sun"));
-        if (key == GLFW_KEY_2) FocusOnObject(FindObjectIndexByName("Mercury"));
-        if (key == GLFW_KEY_3) FocusOnObject(FindObjectIndexByName("Venus"));
-        if (key == GLFW_KEY_4) FocusOnObject(FindObjectIndexByName("Earth"));
-        if (key == GLFW_KEY_5) FocusOnObject(FindObjectIndexByName("Mars"));
-        if (key == GLFW_KEY_6) FocusOnObject(FindObjectIndexByName("Jupiter"));
-        if (key == GLFW_KEY_7) FocusOnObject(FindObjectIndexByName("Saturn"));
-        if (key == GLFW_KEY_8) FocusOnObject(FindObjectIndexByName("Uranus"));
-        if (key == GLFW_KEY_9) FocusOnObject(FindObjectIndexByName("Neptune"));
-        if (key == GLFW_KEY_0) FocusOnObject(FindObjectIndexByName("Pluto"));
-        if (key == GLFW_KEY_M) FocusOnObject(FindObjectIndexByName("Moon"));
-        if (key == GLFW_KEY_I) FocusOnObject(FindObjectIndexByName("Io"));
-        if (key == GLFW_KEY_E) FocusOnObject(FindObjectIndexByName("Europa"));
-        if (key == GLFW_KEY_G) FocusOnObject(FindObjectIndexByName("Ganymede"));
-        if (key == GLFW_KEY_C) FocusOnObject(FindObjectIndexByName("Callisto"));
-        if (key == GLFW_KEY_T) FocusOnObject(FindObjectIndexByName("Titan"));
-        if (key == GLFW_KEY_R) FocusOnObject(FindObjectIndexByName("Triton"));
-        if (key == GLFW_KEY_H) FocusOnObject(FindObjectIndexByName("Charon"));
-        if (key == GLFW_KEY_Y) FocusOnObject(FindObjectIndexByName("Ceres"));
-        if (key == GLFW_KEY_X) FocusOnObject(FindObjectIndexByName("Eris"));
-    }
+    Object &lastObj = objs[objs.size() - 1];
 
-
-    if (glfwGetKey(window, GLFW_KEY_W)==GLFW_PRESS){
+    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)
+    {
         cameraPos += cameraSpeed * cameraFront;
     }
-    if (glfwGetKey(window, GLFW_KEY_S)==GLFW_PRESS){
+    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)
+    {
         cameraPos -= cameraSpeed * cameraFront;
     }
 
-    if (glfwGetKey(window, GLFW_KEY_A)==GLFW_PRESS){
+    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)
+    {
         cameraPos -= cameraSpeed * glm::normalize(glm::cross(cameraFront, cameraUp));
     }
-    if (glfwGetKey(window, GLFW_KEY_D)==GLFW_PRESS){
+    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)
+    {
         cameraPos += cameraSpeed * glm::normalize(glm::cross(cameraFront, cameraUp));
     }
 
-    if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS){
+    if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS)
+    {
         cameraPos += cameraSpeed * cameraUp;
     }
-    if (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS){
+    if (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS)
+    {
         cameraPos -= cameraSpeed * cameraUp;
     }
 
-    if (glfwGetKey(window, GLFW_KEY_K) == GLFW_PRESS){
+    if (glfwGetKey(window, GLFW_KEY_K) == GLFW_PRESS)
+    {
         pause = true;
     }
-    if (glfwGetKey(window, GLFW_KEY_K) == GLFW_RELEASE){
+    if (glfwGetKey(window, GLFW_KEY_K) == GLFW_RELEASE)
+    {
         pause = false;
     }
-    
-    if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS){
-        glfwTerminate();
-        glfwWindowShouldClose(window);
+
+    if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS)
+    {
+        glfwSetWindowShouldClose(window, GLFW_TRUE);
         running = false;
     }
-    if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+    if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
+    {
         glfwSetWindowShouldClose(window, GLFW_TRUE);
         running = false;
     }
 
     // init arrows pos up down left right
-    if(!objs.empty() && objs[objs.size() - 1].Initalizing){
-        if (key == GLFW_KEY_UP && (action == GLFW_PRESS || action == GLFW_REPEAT)){
-            if (!shiftPressed) {
-                objs[objs.size()-1].position[1] += objs[objs.size() - 1].radius * 0.2;
+    if (!objs.empty() && objs[objs.size() - 1].Initalizing)
+    {
+        if (key == GLFW_KEY_UP && (action == GLFW_PRESS || action == GLFW_REPEAT))
+        {
+            if (!shiftPressed)
+            {
+                objs[objs.size() - 1].position[1] += objs[objs.size() - 1].radius * 0.2;
             }
         };
-        if (key == GLFW_KEY_DOWN && (action == GLFW_PRESS || action == GLFW_REPEAT)) {
-            if (!shiftPressed) {
-                objs[objs.size()-1].position[1] -= objs[objs.size() - 1].radius * 0.2;
+        if (key == GLFW_KEY_DOWN && (action == GLFW_PRESS || action == GLFW_REPEAT))
+        {
+            if (!shiftPressed)
+            {
+                objs[objs.size() - 1].position[1] -= objs[objs.size() - 1].radius * 0.2;
             }
         }
-        if(key == GLFW_KEY_RIGHT && (action == GLFW_PRESS || action == GLFW_REPEAT)){
-            objs[objs.size()-1].position[0] += objs[objs.size() - 1].radius * 0.2;
+        if (key == GLFW_KEY_RIGHT && (action == GLFW_PRESS || action == GLFW_REPEAT))
+        {
+            objs[objs.size() - 1].position[0] += objs[objs.size() - 1].radius * 0.2;
         };
-        if(key == GLFW_KEY_LEFT && (action == GLFW_PRESS || action == GLFW_REPEAT)){
-            objs[objs.size()-1].position[0] -= objs[objs.size() - 1].radius * 0.2;
+        if (key == GLFW_KEY_LEFT && (action == GLFW_PRESS || action == GLFW_REPEAT))
+        {
+            objs[objs.size() - 1].position[0] -= objs[objs.size() - 1].radius * 0.2;
         };
-        if (key == GLFW_KEY_UP && (action == GLFW_PRESS || action == GLFW_REPEAT)) {
-            objs[objs.size()-1].position[2] += objs[objs.size() - 1].radius * 0.2;
+        if (key == GLFW_KEY_UP && (action == GLFW_PRESS || action == GLFW_REPEAT))
+        {
+            objs[objs.size() - 1].position[2] += objs[objs.size() - 1].radius * 0.2;
         };
 
-        if (key == GLFW_KEY_DOWN && (action == GLFW_PRESS || action == GLFW_REPEAT)) {
-            objs[objs.size()-1].position[2] -= objs[objs.size() - 1].radius * 0.2;
+        if (key == GLFW_KEY_DOWN && (action == GLFW_PRESS || action == GLFW_REPEAT))
+        {
+            objs[objs.size() - 1].position[2] -= objs[objs.size() - 1].radius * 0.2;
         }
     };
-    
 };
-void mouse_callback(GLFWwindow* window, double xpos, double ypos) {
-    if (firstMouseSample) {
-        lastX = static_cast<float>(xpos);
-        lastY = static_cast<float>(ypos);
-        firstMouseSample = false;
-        return;
-    }
+void mouse_callback(GLFWwindow *window, double xpos, double ypos)
+{
 
     float xoffset = xpos - lastX;
-    float yoffset = lastY - ypos; 
+    float yoffset = lastY - ypos;
     lastX = xpos;
     lastY = ypos;
 
@@ -731,8 +575,10 @@ void mouse_callback(GLFWwindow* window, double xpos, double ypos) {
     yaw += xoffset;
     pitch += yoffset;
 
-    if(pitch > 89.0f) pitch = 89.0f;
-    if(pitch < -89.0f) pitch = -89.0f;
+    if (pitch > 89.0f)
+        pitch = 89.0f;
+    if (pitch < -89.0f)
+        pitch = -89.0f;
 
     glm::vec3 front;
     front.x = cos(glm::radians(yaw)) * cos(glm::radians(pitch));
@@ -740,143 +586,403 @@ void mouse_callback(GLFWwindow* window, double xpos, double ypos) {
     front.z = sin(glm::radians(yaw)) * cos(glm::radians(pitch));
     cameraFront = glm::normalize(front);
 }
-void mouseButtonCallback(GLFWwindow* window, int button, int action, int mods){
-    if (button == GLFW_MOUSE_BUTTON_LEFT){
-        if (action == GLFW_PRESS){
-            objs.emplace_back(glm::vec3(0.0, 0.0, 0.0), glm::vec3(0.0f, 0.0f, 0.0f), initMass);
-            objs[objs.size()-1].Initalizing = true;
+void mouseButtonCallback(GLFWwindow *window, int button, int action, int mods)
+{
+    if (button == GLFW_MOUSE_BUTTON_LEFT)
+    {
+        if (action == GLFW_PRESS)
+        {
+            objs.emplace_back(glm::vec3(0.0, 0.0, 0.0), glm::vec3(0.0f, 0.0f, 0.0f), initMass, kRadiusScale);
+            objs[objs.size() - 1].Initalizing = true;
         };
-        if (action == GLFW_RELEASE){
-            objs[objs.size()-1].Initalizing = false;
-            objs[objs.size()-1].Launched = true;
+        if (action == GLFW_RELEASE)
+        {
+            objs[objs.size() - 1].Initalizing = false;
+            objs[objs.size() - 1].Launched = true;
         };
     };
-    if (!objs.empty() && button == GLFW_MOUSE_BUTTON_RIGHT && objs[objs.size()-1].Initalizing) {
-        if (action == GLFW_PRESS || action == GLFW_REPEAT) {
-            objs[objs.size()-1].mass *= 1.2;}
-            if (verboseDebugLogs) {
-                std::cout << "MASS: " << objs[objs.size()-1].mass << std::endl;
-            }
+    if (!objs.empty() && button == GLFW_MOUSE_BUTTON_RIGHT && objs[objs.size() - 1].Initalizing)
+    {
+        if (action == GLFW_PRESS || action == GLFW_REPEAT)
+        {
+            objs[objs.size() - 1].mass *= 1.2;
+        }
     }
 };
-void scroll_callback(GLFWwindow* window, double xoffset, double yoffset){
-    float cameraSpeed = CameraTranslationSpeed() * 12.0f;
-    if(yoffset>0){
+void scroll_callback(GLFWwindow *window, double xoffset, double yoffset)
+{
+    float cameraSpeed = 250000.0f * deltaTime;
+    if (yoffset > 0)
+    {
         cameraPos += cameraSpeed * cameraFront;
-    } else if(yoffset<0){
+    }
+    else if (yoffset < 0)
+    {
         cameraPos -= cameraSpeed * cameraFront;
     }
 }
 
-glm::vec3 sphericalToCartesian(float r, float theta, float phi){
-    float x = r * sin(theta) * cos(phi);
-    float y = r * cos(theta);
-    float z = r * sin(theta) * sin(phi);
-    return glm::vec3(x, y, z);
-};
-void DrawGrid(GLuint shaderProgram, GLuint gridVAO, size_t vertexCount) {
+void framebufferSizeCallback(GLFWwindow *window, int width, int height)
+{
+    windowWidth = width;
+    windowHeight = height;
+    glViewport(0, 0, width, height);
+}
+
+std::vector<float> CreateGridVertices(float size, int divisions, const glm::vec3 &center)
+{
+    return CreateBaseGridVertices(size, divisions, center.x, center.z);
+}
+
+void ApplyPlanetMaterial(Object &obj, int surfaceType, glm::vec4 secondaryColor, glm::vec4 accentColor, float patternScale, float atmosphereStrength)
+{
+    obj.surfaceType = surfaceType;
+    obj.secondaryColor = secondaryColor;
+    obj.accentColor = accentColor;
+    obj.patternScale = patternScale;
+    obj.atmosphereStrength = atmosphereStrength;
+}
+
+glm::vec3 ComputeOrbitVelocity(const glm::vec3 &position, const glm::vec3 &center, float centralMass, float orbitDirection)
+{
+    glm::vec3 radial = position - center;
+    glm::vec3 planarRadial = glm::vec3(radial.x, 0.0f, radial.z);
+    float planarDistance = glm::length(planarRadial);
+    if (planarDistance <= 0.0f)
+    {
+        return glm::vec3(0.0f);
+    }
+
+    float orbitalSpeedMetersPerSecond = std::sqrt(static_cast<float>(G) * centralMass / (planarDistance * kMetersPerWorldUnit));
+    glm::vec3 tangent = glm::normalize(glm::cross(glm::vec3(0.0f, orbitDirection, 0.0f), planarRadial));
+    return tangent * (orbitalSpeedMetersPerSecond / kMetersPerWorldUnit);
+}
+
+glm::vec3 ComputeAccelerationFrom(const Object &object, const Object &attractor)
+{
+    glm::vec3 offset = attractor.GetPos() - object.GetPos();
+    float distanceUnits = glm::length(offset);
+    if (distanceUnits <= 0.0001f)
+    {
+        return glm::vec3(0.0f);
+    }
+
+    float distanceMeters = distanceUnits * kMetersPerWorldUnit;
+    float accelerationMetersPerSecondSq = static_cast<float>(G * attractor.mass / (distanceMeters * distanceMeters));
+    glm::vec3 direction = offset / distanceUnits;
+    return direction * (accelerationMetersPerSecondSq / kMetersPerWorldUnit);
+}
+
+void ResolveCollisions(std::vector<Object> &objects)
+{
+    for (size_t i = 0; i < objects.size(); ++i)
+    {
+        size_t j = i + 1;
+        while (j < objects.size())
+        {
+            Object &a = objects[i];
+            Object &b = objects[j];
+
+            if (a.Initalizing || b.Initalizing)
+            {
+                ++j;
+                continue;
+            }
+
+            glm::vec3 delta = b.position - a.position;
+            float distance = glm::length(delta);
+            float minDistance = a.radius + b.radius;
+            if (distance >= minDistance)
+            {
+                ++j;
+                continue;
+            }
+
+            if (b.mass > a.mass)
+            {
+                std::swap(objects[i], objects[j]);
+            }
+
+            Object &survivor = objects[i];
+            Object &absorbed = objects[j];
+            float totalMass = survivor.mass + absorbed.mass;
+            if (totalMass <= 0.0f)
+            {
+                ++j;
+                continue;
+            }
+
+            survivor.position = (survivor.position * survivor.mass + absorbed.position * absorbed.mass) / totalMass;
+            survivor.velocity = (survivor.velocity * survivor.mass + absorbed.velocity * absorbed.mass) / totalMass;
+            survivor.density = (survivor.density * survivor.mass + absorbed.density * absorbed.mass) / totalMass;
+            survivor.color = (survivor.color * survivor.mass + absorbed.color * absorbed.mass) / totalMass;
+            survivor.secondaryColor = (survivor.secondaryColor * survivor.mass + absorbed.secondaryColor * absorbed.mass) / totalMass;
+            survivor.accentColor = (survivor.accentColor * survivor.mass + absorbed.accentColor * absorbed.mass) / totalMass;
+            survivor.patternScale = (survivor.patternScale * survivor.mass + absorbed.patternScale * absorbed.mass) / totalMass;
+            survivor.atmosphereStrength = std::max(survivor.atmosphereStrength, absorbed.atmosphereStrength);
+            survivor.gravityVector = (survivor.gravityVector * survivor.mass + absorbed.gravityVector * absorbed.mass) / totalMass;
+            survivor.mass = totalMass;
+            survivor.glow = survivor.glow || absorbed.glow;
+            survivor.trailPoints.insert(survivor.trailPoints.end(), absorbed.trailPoints.begin(), absorbed.trailPoints.end());
+            if (survivor.trailPoints.size() > kMaxTrailPoints)
+            {
+                survivor.trailPoints.erase(survivor.trailPoints.begin(),
+                                           survivor.trailPoints.begin() + (survivor.trailPoints.size() - kMaxTrailPoints));
+            }
+
+            if (!survivor.hasRing && absorbed.hasRing && !survivor.glow)
+            {
+                survivor.hasRing = true;
+                survivor.ringColor = absorbed.ringColor;
+                survivor.ringInnerScale = absorbed.ringInnerScale;
+                survivor.ringOuterScale = absorbed.ringOuterScale;
+                std::vector<float> ringVertices = survivor.DrawRing();
+                survivor.ringVertexCount = ringVertices.size();
+                CreateVBOVAO(survivor.ringVAO, survivor.ringVBO, ringVertices.data(), survivor.ringVertexCount);
+            }
+
+            if (absorbed.hasRing)
+            {
+                glDeleteVertexArrays(1, &absorbed.ringVAO);
+                glDeleteBuffers(1, &absorbed.ringVBO);
+            }
+            glDeleteVertexArrays(1, &absorbed.VAO);
+            glDeleteBuffers(1, &absorbed.VBO);
+
+            survivor.UpdateRadius();
+            survivor.UpdateVertices();
+            objects.erase(objects.begin() + j);
+        }
+    }
+}
+
+void UpdateTrails(std::vector<Object> &objects)
+{
+    for (auto &obj : objects)
+    {
+        if (obj.Initalizing || obj.glow)
+        {
+            continue;
+        }
+
+        float sampleDistance = std::max(obj.radius * 0.35f, 80.0f);
+        if (obj.trailPoints.empty() || glm::distance(obj.trailPoints.back(), obj.position) >= sampleDistance)
+        {
+            obj.trailPoints.push_back(obj.position);
+            if (obj.trailPoints.size() > kMaxTrailPoints)
+            {
+                obj.trailPoints.erase(obj.trailPoints.begin());
+            }
+        }
+    }
+}
+
+void DrawDynamicLines(GLuint shaderProgram, GLuint vao, GLuint vbo, const std::vector<float> &vertices, GLenum mode,
+                      GLint modelLoc, GLint objectColorLoc, GLint secondaryColorLoc, GLint accentColorLoc,
+                      GLint surfaceTypeLoc, GLint patternScaleLoc, GLint atmosphereStrengthLoc, const glm::vec4 &color)
+{
+    if (vertices.size() < 6)
+    {
+        return;
+    }
+
     glUseProgram(shaderProgram);
-    glm::mat4 model = glm::mat4(1.0f); // Identity matrix for the grid
-    GLint modelLoc = glGetUniformLocation(shaderProgram, "model");
-    glUniformMatrix4fv(modelLoc, 1, GL_FALSE, glm::value_ptr(model));
+    glUniformMatrix4fv(modelLoc, 1, GL_FALSE, glm::value_ptr(glm::mat4(1.0f)));
+    glUniform4f(objectColorLoc, color.r, color.g, color.b, color.a);
+    glUniform4f(secondaryColorLoc, color.r, color.g, color.b, color.a);
+    glUniform4f(accentColorLoc, color.r, color.g, color.b, color.a);
+    glUniform1i(glGetUniformLocation(shaderProgram, "isGrid"), 1);
+    glUniform1i(glGetUniformLocation(shaderProgram, "GLOW"), 0);
+    glUniform1i(glGetUniformLocation(shaderProgram, "haloPass"), 0);
+    glUniform1i(surfaceTypeLoc, 0);
+    glUniform1f(patternScaleLoc, 1.0f);
+    glUniform1f(atmosphereStrengthLoc, 0.0f);
 
-    glBindVertexArray(gridVAO);
-    glPointSize(5.0f);
-    glDrawArrays(GL_LINES, 0, vertexCount / 3);
-    glBindVertexArray(0);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_DYNAMIC_DRAW);
+    glDrawArrays(mode, 0, static_cast<GLsizei>(vertices.size() / 3));
 }
-std::vector<float> CreateGridVertices(float size, int divisions, const std::vector<Object>& objs) {
-    std::vector<float> vertices;
-    float step = size / divisions;
-    float halfSize = size / 2.0f;
 
-    // x axis
-    for (int yStep = 3; yStep <= 3; ++yStep) {
-        float y = -halfSize*0.3f + yStep * step;
-        for (int zStep = 0; zStep <= divisions; ++zStep) {
-            float z = -halfSize + zStep * step;
-            for (int xStep = 0; xStep < divisions; ++xStep) {
-                float xStart = -halfSize + xStep * step;
-                float xEnd = xStart + step;
-                vertices.push_back(xStart); vertices.push_back(y); vertices.push_back(z);
-                vertices.push_back(xEnd);   vertices.push_back(y); vertices.push_back(z);
-            }
+void DrawGravityDebug(GLuint shaderProgram, GLuint vao, GLuint vbo, GLint modelLoc, GLint objectColorLoc,
+                      GLint secondaryColorLoc, GLint accentColorLoc, GLint surfaceTypeLoc, GLint patternScaleLoc,
+                      GLint atmosphereStrengthLoc, const std::vector<Object> &objects)
+{
+    for (const auto &obj : objects)
+    {
+        if (obj.Initalizing || obj.glow)
+        {
+            continue;
+        }
+
+        std::vector<float> trailVertices;
+        trailVertices.reserve(obj.trailPoints.size() * 3);
+        for (const auto &point : obj.trailPoints)
+        {
+            trailVertices.push_back(point.x);
+            trailVertices.push_back(point.y);
+            trailVertices.push_back(point.z);
+        }
+        DrawDynamicLines(shaderProgram, vao, vbo, trailVertices, GL_LINE_STRIP, modelLoc, objectColorLoc,
+                         secondaryColorLoc, accentColorLoc, surfaceTypeLoc, patternScaleLoc, atmosphereStrengthLoc,
+                         glm::vec4(obj.color.r, obj.color.g, obj.color.b, 0.55f));
+
+        std::vector<float> forceLine = {
+            obj.position.x, obj.position.y, obj.position.z,
+            obj.position.x + obj.gravityVector.x * kGravityVectorScale,
+            obj.position.y + obj.gravityVector.y * kGravityVectorScale,
+            obj.position.z + obj.gravityVector.z * kGravityVectorScale};
+        DrawDynamicLines(shaderProgram, vao, vbo, forceLine, GL_LINES, modelLoc, objectColorLoc, secondaryColorLoc,
+                         accentColorLoc, surfaceTypeLoc, patternScaleLoc, atmosphereStrengthLoc,
+                         glm::vec4(0.88f, 0.94f, 1.0f, 0.85f));
+    }
+}
+
+void PrintTelemetry(const std::vector<Object> &objects, float simulationTime, bool paused)
+{
+    const Object *sun = nullptr;
+    for (const auto &obj : objects)
+    {
+        if (obj.glow)
+        {
+            sun = &obj;
+            break;
         }
     }
-    // zaxis
-    for (int xStep = 0; xStep <= divisions; ++xStep) {
-        float x = -halfSize + xStep * step;
-        for (int yStep = 3; yStep <= 3; ++yStep) {
-            float y = -halfSize*0.3f + yStep * step;
-            for (int zStep = 0; zStep < divisions; ++zStep) {
-                float zStart = -halfSize + zStep * step;
-                float zEnd = zStart + step;
-                vertices.push_back(x); vertices.push_back(y); vertices.push_back(zStart);
-                vertices.push_back(x); vertices.push_back(y); vertices.push_back(zEnd);
-            }
+
+    ResetTelemetryCursor();
+
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2);
+    out << "Gravity Simulator Telemetry\n";
+    out << "Sim Time: " << simulationTime << " s"
+        << " | Bodies: " << objects.size()
+        << " | State: " << (paused ? "PAUSED" : "RUNNING") << "\n\n";
+    out << std::left
+        << std::setw(10) << "Body"
+        << std::setw(14) << "Mass"
+        << std::setw(12) << "Dist->Sun"
+        << std::setw(12) << "Speed"
+        << std::setw(12) << "|Gravity|"
+        << std::setw(14) << "Position"
+        << "\n";
+    out << std::string(74, '-') << "\n";
+
+    for (const auto &obj : objects)
+    {
+        float distanceToSun = 0.0f;
+        if (sun != nullptr && &obj != sun)
+        {
+            distanceToSun = glm::distance(obj.position, sun->position);
         }
+
+        std::ostringstream massText;
+        massText << std::scientific << std::setprecision(2) << obj.mass;
+
+        std::ostringstream positionText;
+        positionText << std::fixed << std::setprecision(0)
+                     << "(" << obj.position.x << ", " << obj.position.y << ", " << obj.position.z << ")";
+
+        out << std::left
+            << std::setw(10) << obj.name
+            << std::setw(14) << massText.str()
+            << std::setw(12) << distanceToSun
+            << std::setw(12) << glm::length(obj.velocity)
+            << std::setw(12) << glm::length(obj.gravityVector)
+            << std::setw(14) << positionText.str()
+            << "\n";
     }
 
-    
-
-    return vertices;
+    std::cout << out.str() << std::flush;
 }
-std::vector<float> UpdateGridVertices(std::vector<float> vertices, const std::vector<Object>& objs){
-    
-    // centre of mass calc
-    float totalMass = 0.0f;
-    float comY = 0.0f;
-    for (const auto& obj : objs) {
-        if (obj.Initalizing) continue;
-        comY += obj.mass * obj.position.y;
-        totalMass += obj.mass;
-    }
-    if (totalMass > 0) comY /= totalMass;
-    
-    float originalMaxY = -std::numeric_limits<float>::infinity();
-    for (int i = 0; i < vertices.size(); i += 3) {
-        originalMaxY = std::max(originalMaxY, vertices[i+1]);
+
+void InitializeTelemetryConsole()
+{
+    HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (console == INVALID_HANDLE_VALUE || console == nullptr)
+    {
+        return;
     }
 
-    float verticalShift = comY - originalMaxY;
-    if (verboseDebugLogs) {
-        std::cout << "vertical shift: " << verticalShift
-                  << " | comY: " << comY
-                  << " | originalmaxy: " << originalMaxY << std::endl;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (!GetConsoleScreenBufferInfo(console, &info))
+    {
+        return;
     }
 
+    DWORD cellCount = static_cast<DWORD>(info.dwSize.X) * static_cast<DWORD>(info.dwSize.Y);
+    DWORD written = 0;
+    COORD home = {0, 0};
+    FillConsoleOutputCharacterA(console, ' ', cellCount, home, &written);
+    FillConsoleOutputAttribute(console, info.wAttributes, cellCount, home, &written);
+    SetConsoleCursorPosition(console, home);
 
-    for (int i = 0; i < vertices.size(); i += 3) {
+    CONSOLE_CURSOR_INFO cursorInfo;
+    if (GetConsoleCursorInfo(console, &cursorInfo))
+    {
+        cursorInfo.bVisible = FALSE;
+        SetConsoleCursorInfo(console, &cursorInfo);
+    }
+}
 
-        // mass bending space
-        glm::vec3 vertexPos(vertices[i], vertices[i+1], vertices[i+2]);
+void ResetTelemetryCursor()
+{
+    HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (console == INVALID_HANDLE_VALUE || console == nullptr)
+    {
+        return;
+    }
+
+    COORD home = {0, 0};
+    SetConsoleCursorPosition(console, home);
+}
+
+std::vector<float> UpdateGridVertices(std::vector<float> vertices, const std::vector<Object> &objs)
+{
+    for (int i = 0; i < vertices.size(); i += 3)
+    {
+        glm::vec3 vertexPos(vertices[i], vertices[i + 1], vertices[i + 2]);
         glm::vec3 totalDisplacement(0.0f);
-        for (const auto& obj : objs) {
-            //f (obj.Initalizing) continue;
 
+        for (const auto &obj : objs)
+        {
             glm::vec3 toObject = obj.GetPos() - vertexPos;
             float distance = glm::length(toObject);
-            float distance_m = distance * 1000.0f;
-            float rs = (2*G*obj.mass)/(c*c);
+            if (distance <= 0.001f)
+            {
+                continue;
+            }
 
-            float dz = 2 * sqrt(rs * (distance_m - rs));
-            totalDisplacement.y += dz * 2.0f;
+            // Calculate Schwarzschild warp
+            float distance_m = distance * 1000.0f;
+            float rs = (2 * G * obj.mass) / (c * c);
+            float inside = std::max(rs * (distance_m - rs), 0.0f);
+            float warpDepth = 2.0f * sqrt(inside);
+
+            // Set warp radius based on object type
+            float falloffRadius = obj.glow ? kSunWarpRadius : kPlanetWarpRadius;
+            float normalizedDistance = distance / falloffRadius;
+            float falloff = exp(-(normalizedDistance * normalizedDistance));
+
+            // Different weights for sun vs planets
+            float bodyWeight = obj.glow ? 1.0f : 0.3f;
+
+            // Direction toward the massive object (normalized)
+            glm::vec3 direction = glm::normalize(toObject);
+
+            // Apply displacement toward the object (radial compression) and vertical depression
+            float radialDisplacement = warpDepth * bodyWeight * falloff * kGridWarpStrength;
+            totalDisplacement += direction * radialDisplacement;
+
+            // Add vertical depression for visual effect
+            totalDisplacement.y -= warpDepth * bodyWeight * falloff * kGridWarpStrength * 0.5f;
         }
-        vertices[i+1] = totalDisplacement.y + -std::fabs(verticalShift);
+
+        // Apply accumulated displacement
+        vertices[i] -= totalDisplacement.x;
+        vertices[i + 1] -= totalDisplacement.y;
+        vertices[i + 2] -= totalDisplacement.z;
     }
 
     return vertices;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
